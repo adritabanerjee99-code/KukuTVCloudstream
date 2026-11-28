@@ -60,7 +60,8 @@ class ExampleProvider : MainAPI() {
         val results = mutableListOf<SearchResponse>()
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
-            val title = obj.optString("title").ifBlank { obj.optString("name") }
+            val rawTitle = obj.optString("title").ifBlank { obj.optString("name") }
+            val title = rawTitle.removePrefix("Poster_").removePrefix("poster_").trim()
             val slug = obj.optString("slug").ifBlank { obj.optString("id") }
             val poster = obj.optString("poster")
                 .ifBlank { obj.optString("thumbnail") }
@@ -81,10 +82,16 @@ class ExampleProvider : MainAPI() {
     private fun Element.toSearchResult(): SearchResponse? {
         val href = fixUrlNull(this.attr("href")) ?: return null
         val img = this.selectFirst("img")
-        val title = this.attr("title")
+        val rawTitle = this.attr("title")
             .ifBlank { img?.attr("alt") ?: "" }
             .ifBlank { this.text().trim() }
-        if (title.isBlank()) return null
+
+        val title = rawTitle
+            .removePrefix("Poster_")
+            .removePrefix("poster_")
+            .trim()
+
+        if (title.isBlank() || title.equals("Watch Now", ignoreCase = true)) return null
 
         val poster = fixUrlNull(img?.attr("src") ?: img?.attr("data-src"))
         return newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
@@ -142,15 +149,31 @@ class ExampleProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val res = app.get(data).text
-        // Extract direct .m3u8 or .mp4 stream URLs embedded in page scripts
+        val res = app.get(data).text.replace("\\/", "/")
         val streamRegex = Regex("""https?://[^\s"'\\]+\.(m3u8|mp4)(\?[^\s"'\\]*)?""")
-        streamRegex.findAll(res).map { it.value }.distinct().forEach { streamUrl ->
+        val allUrls = streamRegex.findAll(res)
+            .map { it.value }
+            .filterNot { it.contains("trailer", ignoreCase = true) || it.contains("preview", ignoreCase = true) }
+            .distinct()
+            .toList()
+
+        // Prefer master m3u8 playlist if available; otherwise take the first valid stream
+        val masterUrls = allUrls.filter { it.contains("master.m3u8", ignoreCase = true) || it.contains("index.m3u8", ignoreCase = true) }
+        val finalUrls = if (masterUrls.isNotEmpty()) masterUrls.take(1) else allUrls.take(2)
+
+        finalUrls.forEachIndexed { index, streamUrl ->
             val isM3u8 = streamUrl.contains(".m3u8", ignoreCase = true)
+            val label = when {
+                streamUrl.contains("1080") -> "KukuTV (1080p)"
+                streamUrl.contains("720") -> "KukuTV (720p)"
+                streamUrl.contains("480") -> "KukuTV (480p)"
+                isM3u8 -> "KukuTV (Auto HLS)"
+                else -> "KukuTV Stream ${index + 1}"
+            }
             callback.invoke(
                 newExtractorLink(
                     source = this.name,
-                    name = this.name,
+                    name = label,
                     url = streamUrl,
                     type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
                 ) {
