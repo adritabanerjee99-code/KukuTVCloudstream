@@ -33,7 +33,7 @@ subprojects {
     apply(plugin = "com.android.library")
     apply(plugin = "kotlin-android")
     apply(plugin = "com.lagradost.cloudstream3.gradle")
-
+    
     cloudstream {
         // when running through github workflow, GITHUB_REPOSITORY should contain current repository name
         // you can modify it to use other git hosting services, like gitlab
@@ -41,7 +41,9 @@ subprojects {
     }
 
     android {
+        namespace= "com.lagradost"
         compileSdkVersion(30)
+        
 
         defaultConfig {
             minSdk = 21
