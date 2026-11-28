@@ -1,0 +1,8 @@
+{
+  "name": "KukuTV Repository",
+  "description": "Custom CloudStream extensions",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/adritabanerjee99-code/KukuTVCloudstream/builds/plugins.json"
+  ]
+}
