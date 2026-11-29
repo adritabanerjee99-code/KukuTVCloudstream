@@ -2,142 +2,254 @@ package com.example
 
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.*
-import org.json.JSONArray
+import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
-import org.jsoup.nodes.Element
+import java.net.URLEncoder
 
 class ExampleProvider : MainAPI() {
-    override var mainUrl = "https://kukutv.app"
+    // Stock host: "https://api.kukufm.com" | Mod mirror from script: "https://kuku.elitemods.in"
+    override var mainUrl = "https://kuku.elitemods.in"
     override var name = "KukuTV"
     override val hasMainPage = true
     override var lang = "hi"
     override val supportedTypes = setOf(TvType.TvSeries, TvType.Movie)
 
+    private val fbKey = "AIzaSyCKncphbcD-b6vIRNByOnfnQlI1kqnNqNg"
+    private val appHeaders = mapOf(
+        "User-Agent" to "kukufm-android-ree/5.8.6",
+        "app-version" to "50807",
+        "package-name" to "com.vlv.aravali.reels",
+        "build-number" to "5080703",
+        "install-source" to "google_play",
+        "client-country" to "IN",
+        "Accept" to "application/json"
+    )
+
+    private var cachedToken: String? = null
+    private var tokenExpiryMs: Long = 0L
+    private var cachedCookie: String? = null
+    private var cookieExpiryMs: Long = 0L
+
+    private suspend fun getSessionToken(forceRefresh: Boolean = false): String {
+        val now = System.currentTimeMillis()
+        if (!forceRefresh && !cachedToken.isNullOrBlank() && now < tokenExpiryMs - 60_000L) {
+            return cachedToken!!
+        }
+
+        // 1. Firebase anonymous sign-up for idToken
+        val fbRes = app.post(
+            "https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=$fbKey",
+            headers = mapOf("Content-Type" to "application/json"),
+            requestBody = "{}".toRequestBody("application/json; charset=utf-8".toMediaType())
+        ).text
+        val idToken = JSONObject(fbRes).optString("idToken")
+        if (idToken.isBlank()) throw ErrorLoadingException("Firebase sign-in failed")
+
+        // 2. Exchange Firebase idToken for Kuku session JWT
+        val formBody = FormBody.Builder()
+            .add("app_name", "com.vlv.aravali.reels")
+            .add("os_type", "android")
+            .add("app_build_number", "50807")
+            .add("installed_version", "5.8.7")
+            .add("firebase_token", idToken)
+            .add("ad_uri", "")
+            .add("appsflyer_data", "")
+            .add("user_name", "")
+            .add("user_image_url", "")
+            .add("advertising_id", "00000000-0000-0000-0000-000000000000")
+            .add("android_id", "7901000000000000")
+            .add("is_upi_app_installed", "false")
+            .build()
+
+        val authHeaders = appHeaders + ("Content-Type" to "application/x-www-form-urlencoded")
+        val tokRes = app.post(
+            "$mainUrl/api/v1.1/users/get-session-token/",
+            headers = authHeaders,
+            requestBody = formBody
+        ).text
+
+        val tokJson = JSONObject(tokRes)
+        val accessToken = tokJson.optString("access_token")
+        if (accessToken.isBlank()) throw ErrorLoadingException("KukuTV token missing")
+
+        cachedToken = accessToken
+        tokenExpiryMs = now + 24L * 60L * 60L * 1000L
+        return accessToken
+    }
+
+    private suspend fun apiGet(path: String, retry: Boolean = true): JSONObject {
+        val token = getSessionToken(forceRefresh = !retry)
+        val response = app.get(
+            "$mainUrl$path",
+            headers = appHeaders + ("Authorization" to "jwt $token")
+        )
+        if (response.code == 401 && retry) {
+            return apiGet(path, retry = false)
+        }
+        return JSONObject(response.text)
+    }
+
+    private suspend fun getCloudFrontCookie(): String {
+        val now = System.currentTimeMillis()
+        if (!cachedCookie.isNullOrBlank() && now < cookieExpiryMs - 300_000L) {
+            return cachedCookie!!
+        }
+        val json = apiGet("/api/v1.0/utility/refresh-cloudfront-cookie/")
+        val cookie = json.optString("combined_cookie")
+        if (cookie.isNotBlank()) {
+            cachedCookie = cookie
+            cookieExpiryMs = now + 90L * 60L * 1000L
+        }
+        return cookie
+    }
+
+    private fun parseCard(card: JSONObject?): SearchResponse? {
+        if (card == null) return null
+        val show = card.optJSONObject("show")
+        val slug = card.optString("slug").ifBlank { show?.optString("slug") ?: "" }
+        if (slug.isBlank()) return null
+
+        val meta = card.optJSONObject("metadata")
+        val rawTitle = show?.optString("title")
+            ?.ifBlank { card.optString("title") }
+            ?.ifBlank { meta?.optString("title") }
+            ?.ifBlank { slug.replace("_", " ") }
+            ?: slug
+
+        val title = rawTitle.removePrefix("Poster_").trim()
+        val poster = card.optString("image")
+            .ifBlank { show?.optString("image") ?: "" }
+            .ifBlank { meta?.optString("image") ?: "" }
+
+        return newTvSeriesSearchResponse(title, slug, TvType.TvSeries) {
+            this.posterUrl = fixUrlNull(poster)
+        }
+    }
+
     override suspend fun getMainPage(
         page: Int,
         request: MainPageRequest
     ): HomePageResponse {
-        val doc = app.get(mainUrl).document
         val homeRows = mutableListOf<HomePageList>()
 
-        // 1. Try parsing Next.js embedded __NEXT_DATA__ JSON
-        val nextDataText = doc.selectFirst("script#__NEXT_DATA__")?.data()
-        if (!nextDataText.isNullOrBlank()) {
-            try {
-                val root = JSONObject(nextDataText)
-                val pageProps = root.optJSONObject("props")?.optJSONObject("pageProps")
-                if (pageProps != null) {
-                    val keys = pageProps.keys()
-                    while (keys.hasNext()) {
-                        val key = keys.next()
-                        val arr = pageProps.optJSONArray(key)
-                        if (arr != null && arr.length() > 0) {
-                            val items = parseJsonShowList(arr)
-                            if (items.isNotEmpty()) {
-                                homeRows.add(HomePageList(key.replaceFirstChar { it.uppercase() }, items))
-                            }
-                        }
-                    }
+        // Main home feed
+        val homeJson = apiGet("/api/v3/home/all/")
+        val sections = homeJson.optJSONArray("items")
+        if (sections != null) {
+            for (i in 0 until sections.length()) {
+                val sec = sections.optJSONObject(i) ?: continue
+                if (sec.optString("view_type") == "banner") continue
+                val rowTitle = sec.optString("title").ifBlank { sec.optString("slug") }
+                val itemsArr = sec.optJSONArray("items") ?: continue
+                val cards = mutableListOf<SearchResponse>()
+                for (j in 0 until itemsArr.length()) {
+                    parseCard(itemsArr.optJSONObject(j))?.let { cards.add(it) }
                 }
-            } catch (_: Exception) { }
+                if (cards.isNotEmpty()) {
+                    homeRows.add(HomePageList(rowTitle, cards.distinctBy { it.url }))
+                }
+            }
         }
 
-        // 2. Fallback: Parse visible show links from rendered HTML cards
-        if (homeRows.isEmpty()) {
-            val cards = doc.select("a[href*='/show/'], a[href*='/series/'], a[href*='/watch/']")
-                .mapNotNull { it.toSearchResult() }
-                .distinctBy { it.url }
-
-            if (cards.isNotEmpty()) {
-                homeRows.add(HomePageList("Featured Shows", cards))
-            }
+        // Category tabs (AI Drama, Originals, K Drama, Ranking)
+        val categories = listOf("AI Drama", "Originals", "K Drama", "Ranking")
+        for (cat in categories) {
+            try {
+                val encoded = URLEncoder.encode(cat, "UTF-8")
+                val catJson = apiGet("/api/v3/home/category_more_shows?size=24&offset=0&selected_tab=popular&item_type=trope&show_category=$encoded")
+                val catSections = catJson.optJSONArray("items") ?: continue
+                val catCards = mutableListOf<SearchResponse>()
+                for (i in 0 until catSections.length()) {
+                    val subItems = catSections.optJSONObject(i)?.optJSONArray("items") ?: continue
+                    for (j in 0 until subItems.length()) {
+                        parseCard(subItems.optJSONObject(j))?.let { catCards.add(it) }
+                    }
+                }
+                if (catCards.isNotEmpty()) {
+                    homeRows.add(HomePageList(cat, catCards.distinctBy { it.url }))
+                }
+            } catch (_: Exception) { }
         }
 
         return newHomePageResponse(homeRows)
     }
 
-    private fun parseJsonShowList(arr: JSONArray): List<SearchResponse> {
+    override suspend fun search(query: String): List<SearchResponse> {
+        val encoded = URLEncoder.encode(query.trim(), "UTF-8")
+        val searchJson = apiGet("/api/v4/search/?q=$encoded")
+        val sections = searchJson.optJSONArray("items") ?: return emptyList()
         val results = mutableListOf<SearchResponse>()
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            val rawTitle = obj.optString("title").ifBlank { obj.optString("name") }
-            val title = rawTitle.removePrefix("Poster_").removePrefix("poster_").trim()
-            val slug = obj.optString("slug").ifBlank { obj.optString("id") }
-            val poster = obj.optString("poster")
-                .ifBlank { obj.optString("thumbnail") }
-                .ifBlank { obj.optString("image") }
 
-            if (title.isNotBlank() && slug.isNotBlank()) {
-                val showUrl = if (slug.startsWith("http")) slug else "$mainUrl/show/$slug"
-                results.add(
-                    newTvSeriesSearchResponse(title, showUrl, TvType.TvSeries) {
-                        this.posterUrl = fixUrlNull(poster)
+        for (i in 0 until sections.length()) {
+            val sec = sections.optJSONObject(i) ?: continue
+            if (sec.optString("slug") != "search_results") continue
+            val items = sec.optJSONArray("items") ?: continue
+            for (j in 0 until items.length()) {
+                parseCard(items.optJSONObject(j))?.let { results.add(it) }
+            }
+        }
+        return results.distinctBy { it.url }
+    }
+
+    override suspend fun load(url: String): LoadResponse? {
+        val slug = url.substringAfterLast("/").substringBefore("?").trim()
+        if (slug.isBlank()) return null
+
+        val detailsJson = try { apiGet("/api/v1.2/channels/$slug/details/") } catch (_: Exception) { null }
+        val firstPage = apiGet("/api/v2.3/channels/$slug/episodes/?page=1")
+
+        val showObj = detailsJson?.optJSONObject("show") ?: firstPage.optJSONObject("show") ?: JSONObject()
+        val title = showObj.optString("title").ifBlank { slug.replace("_", " ") }
+        val poster = fixUrlNull(showObj.optString("image"))
+        val description = showObj.optString("description")
+
+        val episodes = mutableListOf<Episode>()
+        val nPages = firstPage.optInt("n_pages", 1).coerceAtMost(20)
+
+        fun collectEpisodes(pageJson: JSONObject?) {
+            val epArr = pageJson?.optJSONArray("episodes") ?: return
+            for (i in 0 until epArr.length()) {
+                val ep = epArr.optJSONObject(i) ?: continue
+                val epId = ep.optString("id")
+                val epTitle = ep.optString("title").ifBlank { "Episode ${episodes.size + 1}" }
+                val epNum = Regex("""\d+""").find(epTitle)?.value?.toIntOrNull() ?: (episodes.size + 1)
+                val thumb = fixUrlNull(ep.optString("image"))
+
+                val content = ep.optJSONObject("content")
+                val hlsUrl = content?.optString("url")
+                    ?.ifBlank { content.optString("video_hls_url") }
+                    ?.ifBlank { content.optString("hls_url") }
+                    ?: ""
+                val subUrl = content?.optString("subtitle_url") ?: ""
+
+                // Pack slug, episodeId, hlsUrl, and subUrl into data payload for loadLinks
+                val payload = JSONObject().apply {
+                    put("slug", slug)
+                    put("epId", epId)
+                    put("hls", hlsUrl)
+                    put("sub", subUrl)
+                }.toString()
+
+                episodes.add(
+                    newEpisode(payload) {
+                        this.name = epTitle
+                        this.episode = epNum
+                        this.posterUrl = thumb
                     }
                 )
             }
         }
-        return results
-    }
 
-    private fun Element.toSearchResult(): SearchResponse? {
-        val href = fixUrlNull(this.attr("href")) ?: return null
-        val img = this.selectFirst("img")
-        val rawTitle = this.attr("title")
-            .ifBlank { img?.attr("alt") ?: "" }
-            .ifBlank { this.text().trim() }
-
-        val title = rawTitle
-            .removePrefix("Poster_")
-            .removePrefix("poster_")
-            .trim()
-
-        if (title.isBlank() || title.equals("Watch Now", ignoreCase = true)) return null
-
-        val poster = fixUrlNull(img?.attr("src") ?: img?.attr("data-src"))
-        return newTvSeriesSearchResponse(title, href, TvType.TvSeries) {
-            this.posterUrl = poster
-        }
-    }
-
-    override suspend fun search(query: String): List<SearchResponse> {
-        val searchUrl = "$mainUrl/search?q=${query.trim()}"
-        val doc = app.get(searchUrl).document
-        return doc.select("a[href*='/show/'], a[href*='/series/'], a[href*='/watch/']")
-            .mapNotNull { it.toSearchResult() }
-            .distinctBy { it.url }
-    }
-
-    override suspend fun load(url: String): LoadResponse? {
-        val doc = app.get(url).document
-        val title = doc.selectFirst("meta[property='og:title']")?.attr("content")
-            ?.ifBlank { doc.selectFirst("h1")?.text() }
-            ?: return null
-        val poster = fixUrlNull(doc.selectFirst("meta[property='og:image']")?.attr("content"))
-        val description = doc.selectFirst("meta[property='og:description']")?.attr("content")
-
-        val episodes = mutableListOf<Episode>()
-        val epElements = doc.select("a[href*='/episode/'], a[href*='/watch/']")
-        epElements.forEachIndexed { index, el ->
-            val epUrl = fixUrlNull(el.attr("href")) ?: return@forEachIndexed
-            val epTitle = el.text().trim().ifBlank { "Episode ${index + 1}" }
-            episodes.add(
-                newEpisode(epUrl) {
-                    this.name = epTitle
-                    this.episode = index + 1
-                }
-            )
+        collectEpisodes(firstPage)
+        for (p in 2..nPages) {
+            try {
+                collectEpisodes(apiGet("/api/v2.3/channels/$slug/episodes/?page=$p"))
+            } catch (_: Exception) { }
         }
 
-        if (episodes.isEmpty()) {
-            episodes.add(
-                newEpisode(url) {
-                    this.name = "Episode 1"
-                    this.episode = 1
-                }
-            )
-        }
-
-        return newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+        return newTvSeriesLoadResponse(title, slug, TvType.TvSeries, episodes.sortedBy { it.episode }) {
             this.posterUrl = poster
             this.plot = description
         }
@@ -149,38 +261,62 @@ class ExampleProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val res = app.get(data).text.replace("\\/", "/")
-        val streamRegex = Regex("""https?://[^\s"'\\]+\.(m3u8|mp4)(\?[^\s"'\\]*)?""")
-        val allUrls = streamRegex.findAll(res)
-            .map { it.value }
-            .filterNot { it.contains("trailer", ignoreCase = true) || it.contains("preview", ignoreCase = true) }
-            .distinct()
-            .toList()
+        val payload = JSONObject(data)
+        var hlsUrl = payload.optString("hls")
+        var subUrl = payload.optString("sub")
 
-        // Prefer master m3u8 playlist if available; otherwise take the first valid stream
-        val masterUrls = allUrls.filter { it.contains("master.m3u8", ignoreCase = true) || it.contains("index.m3u8", ignoreCase = true) }
-        val finalUrls = if (masterUrls.isNotEmpty()) masterUrls.take(1) else allUrls.take(2)
-
-        finalUrls.forEachIndexed { index, streamUrl ->
-            val isM3u8 = streamUrl.contains(".m3u8", ignoreCase = true)
-            val label = when {
-                streamUrl.contains("1080") -> "KukuTV (1080p)"
-                streamUrl.contains("720") -> "KukuTV (720p)"
-                streamUrl.contains("480") -> "KukuTV (480p)"
-                isM3u8 -> "KukuTV (Auto HLS)"
-                else -> "KukuTV Stream ${index + 1}"
-            }
-            callback.invoke(
-                newExtractorLink(
-                    source = this.name,
-                    name = label,
-                    url = streamUrl,
-                    type = if (isM3u8) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-                ) {
-                    this.referer = "$mainUrl/"
+        // Fallback lookup if hls wasn't embedded
+        if (hlsUrl.isBlank()) {
+            val slug = payload.optString("slug")
+            val epId = payload.optString("epId")
+            if (slug.isNotBlank()) {
+                val page1 = apiGet("/api/v2.3/channels/$slug/episodes/?page=1")
+                val epArr = page1.optJSONArray("episodes")
+                if (epArr != null) {
+                    for (i in 0 until epArr.length()) {
+                        val ep = epArr.optJSONObject(i) ?: continue
+                        if (ep.optString("id") == epId) {
+                            val c = ep.optJSONObject("content")
+                            hlsUrl = c?.optString("url")
+                                ?.ifBlank { c.optString("video_hls_url") }
+                                ?.ifBlank { c.optString("hls_url") }
+                                ?: ""
+                            subUrl = c?.optString("subtitle_url") ?: ""
+                            break
+                        }
+                    }
                 }
+            }
+        }
+
+        if (hlsUrl.isBlank()) return false
+
+        val linkHeaders = mutableMapOf(
+            "User-Agent" to "kukufm-android-ree/5.8.6"
+        )
+        if (hlsUrl.contains("media.cdn.kukufm.com")) {
+            val cookie = try { getCloudFrontCookie() } catch (_: Exception) { "" }
+            if (cookie.isNotBlank()) {
+                linkHeaders["Cookie"] = cookie
+            }
+        }
+
+        if (subUrl.isNotBlank()) {
+            subtitleCallback.invoke(
+                SubtitleFile("English / Hindi", subUrl)
             )
         }
+
+        callback.invoke(
+            newExtractorLink(
+                source = this.name,
+                name = "KukuTV (1080p)",
+                url = hlsUrl,
+                type = ExtractorLinkType.M3U8
+            ) {
+                this.headers = linkHeaders
+            }
+        )
         return true
     }
 }
